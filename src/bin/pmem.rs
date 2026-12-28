@@ -21,6 +21,7 @@ fn main() {
         "store" => cmd_store(rest),
         "link" => cmd_link(rest),
         "recall" => cmd_recall(rest),
+        "list" | "ls" => cmd_list(rest),
         "forget" | "delete" | "rm" | "remove" => cmd_forget(rest),
         "skill" => cmd_skill(rest),
         "global" => cmd_global(rest),
@@ -44,6 +45,7 @@ Magic: 0x50 0x4D ('PM') | Quantization: SQ8 + BQ1 | Hybrid: Vector + BM25 + Grap
 
 USAGE:
   pmem recall [<file.pmem>] \"<query>\" [--top-k 5] [--ns <namespace>] [--tag <tag>] [--json]
+  pmem list   [<file.pmem>] [--ns <namespace>] [--tag <tag>] [--limit 50] [--json]
   pmem forget [<file.pmem>] <id | \"query\"> [--json]
   pmem delete [<file.pmem>] <id | \"query\"> [--json]
   pmem skill  [show] | install [--global]
@@ -581,6 +583,106 @@ fn cmd_recall(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_list(args: &[String]) -> Result<(), String> {
+    let (path, rem) = resolve_db_and_args(args);
+    let mut ns_filter: Option<String> = None;
+    let mut tag_filter: Option<String> = None;
+    let mut limit = 50usize;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < rem.len() {
+        match rem[i].as_str() {
+            "--ns" | "--namespace" if i + 1 < rem.len() => {
+                ns_filter = Some(rem[i + 1].clone());
+                i += 2;
+            }
+            "--tag" if i + 1 < rem.len() => {
+                tag_filter = Some(rem[i + 1].clone());
+                i += 2;
+            }
+            "--limit" | "-n" if i + 1 < rem.len() => {
+                limit = rem[i + 1].parse().map_err(|_| "Invalid --limit")?;
+                i += 2;
+            }
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let mem = PyintelMem::load_mmap(&path)?;
+    register_store(&path);
+    let active: Vec<_> = mem
+        .records
+        .iter()
+        .filter(|r| !r.is_tombstoned())
+        .filter(|r| {
+            ns_filter
+                .as_ref()
+                .map(|ns| r.namespace.eq_ignore_ascii_case(ns))
+                .unwrap_or(true)
+        })
+        .filter(|r| {
+            tag_filter
+                .as_ref()
+                .map(|tag| r.tags.iter().any(|t| t.eq_ignore_ascii_case(tag)))
+                .unwrap_or(true)
+        })
+        .collect();
+
+    let total_matched = active.len();
+    let shown: Vec<_> = active.into_iter().rev().take(limit.max(1)).collect();
+
+    if as_json {
+        let items: Vec<String> = shown
+            .iter()
+            .map(|r| {
+                let tags_str: Vec<String> = r
+                    .tags
+                    .iter()
+                    .map(|t| format!("\"{}\"", escape_json(t)))
+                    .collect();
+                format!(
+                    "{{\"id\":{},\"namespace\":\"{}\",\"content\":\"{}\",\"tags\":[{}],\"importance\":{:.2},\"pinned\":{},\"access_count\":{}}}",
+                    r.id,
+                    escape_json(&r.namespace),
+                    escape_json(&r.content),
+                    tags_str.join(","),
+                    r.importance,
+                    r.is_pinned(),
+                    r.access_count
+                )
+            })
+            .collect();
+        println!(
+            "{{\"total_matched\":{},\"returned\":{},\"records\":[{}]}}",
+            total_matched,
+            shown.len(),
+            items.join(",")
+        );
+    } else {
+        println!(
+            "=== Pyintel Mem List (showing {}/{} matching active nodes) ===",
+            shown.len(),
+            total_matched
+        );
+        for r in shown {
+            let pin_flag = if r.is_pinned() { " [PIN]" } else { "" };
+            println!(
+                "  [id={}] [{}]{} (imp={:.1} | hits={}) {}",
+                r.id, r.namespace, pin_flag, r.importance, r.access_count, r.content
+            );
+            if !r.tags.is_empty() {
+                println!("      tags: {:?}", r.tags);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn scan_dir_for_pmem(dir: &Path, found: &mut Vec<PathBuf>, depth: usize) {
     if depth > 6 {
         return;
@@ -1026,10 +1128,12 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
                 req_id
             ),
             "tools/list" => format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"tools\":[{}, {}, {}, {}, {}, {}]}}}}",
+                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"tools\":[{}, {}, {}, {}, {}, {}, {}, {}]}}}}",
                 req_id,
-                r#"{"name":"mem_store","description":"Store a fact or episodic memory into the persistent .pmem binary vector & temporal graph store","inputSchema":{"type":"object","properties":{"content":{"type":"string"},"namespace":{"type":"string"},"tags":{"type":"string","description":"Comma-separated tags"},"importance":{"type":"number"}},"required":["content"]}}"#,
+                r#"{"name":"mem_store","description":"Store a fact or episodic memory into the persistent .pmem binary vector & temporal graph store","inputSchema":{"type":"object","properties":{"content":{"type":"string"},"namespace":{"type":"string"},"tags":{"type":"string","description":"Comma-separated tags"},"importance":{"type":"number"},"pin":{"type":"boolean","description":"If true, memory never decays under Ebbinghaus forgetting"}},"required":["content"]}}"#,
                 r#"{"name":"mem_recall","description":"Recall relevant memories using 4-signal hybrid scoring (SQ8/BQ1 vector + Okapi BM25 + 2-hop graph boost + Ebbinghaus temporal decay)","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"namespace":{"type":"string"},"tag":{"type":"string"},"top_k":{"type":"integer"}},"required":["query"]}}"#,
+                r#"{"name":"mem_list","description":"List active memories (newest first) with optional namespace, tag, and limit filters","inputSchema":{"type":"object","properties":{"namespace":{"type":"string"},"tag":{"type":"string"},"limit":{"type":"integer"}}}}"#,
+                r#"{"name":"mem_get","description":"Fetch a single active memory node by ID along with its metadata and graph edges","inputSchema":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}}"#,
                 r#"{"name":"mem_forget","description":"Delete or tombstone an outdated or unwanted memory by node ID or search query from the active .pmem store","inputSchema":{"type":"object","properties":{"id":{"type":"integer","description":"Memory node ID to forget"},"query":{"type":"string","description":"Search query to find and forget the top matching memory if ID is unknown"}}}}"#,
                 r#"{"name":"mem_delete","description":"Alias for mem_forget. Delete or tombstone an outdated or unwanted memory by node ID or search query","inputSchema":{"type":"object","properties":{"id":{"type":"integer","description":"Memory node ID to delete"},"query":{"type":"string","description":"Search query to find and delete the top matching memory if ID is unknown"}}}}"#,
                 r#"{"name":"mem_link","description":"Create a typed directed edge (CAUSES, SUPERSEDES, RELATES_TO, PART_OF, DEPENDS_ON) between two memory node IDs","inputSchema":{"type":"object","properties":{"source_id":{"type":"integer"},"target_id":{"type":"integer"},"kind":{"type":"string"},"weight":{"type":"number"}},"required":["source_id","target_id"]}}"#,
@@ -1037,32 +1141,37 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
             ),
             "tools/call" => {
                 let tool_name = extract_json_str(trimmed, "name").unwrap_or_default();
+                // Scope all argument extraction strictly to `params.arguments` so outer JSON-RPC
+                // fields (especially request `"id"`) can never collide with tool parameters.
+                let tool_args = extract_json_object_slice(trimmed, "arguments").unwrap_or(trimmed);
                 let tool_output = match tool_name.as_str() {
                     "mem_store" => {
-                        let content = extract_json_str(trimmed, "content").unwrap_or_default();
-                        let ns = extract_json_str(trimmed, "namespace")
+                        let content = extract_json_str(tool_args, "content").unwrap_or_default();
+                        let ns = extract_json_str(tool_args, "namespace")
                             .unwrap_or_else(|| "default".to_string());
-                        let tags_raw = extract_json_str(trimmed, "tags").unwrap_or_default();
+                        let tags_raw = extract_json_str(tool_args, "tags").unwrap_or_default();
                         let tags: Vec<String> = tags_raw
                             .split(',')
                             .map(|s| s.trim().to_string())
                             .filter(|s| !s.is_empty())
                             .collect();
-                        let imp = extract_json_num(trimmed, "importance").unwrap_or(1.0) as f32;
-                        let id = mem.store(None, &ns, &content, tags, None, imp, false, None);
+                        let imp = extract_json_num(tool_args, "importance").unwrap_or(1.0) as f32;
+                        let pinned = extract_json_bool(tool_args, "pin").unwrap_or(false);
+                        let id = mem.store(None, &ns, &content, tags, None, imp, pinned, None);
                         let _ = mem.save(&path);
                         format!(
-                            "{{\"status\":\"stored\",\"id\":{},\"namespace\":\"{}\",\"total_nodes\":{}}}",
+                            "{{\"status\":\"stored\",\"id\":{},\"namespace\":\"{}\",\"pinned\":{},\"total_nodes\":{}}}",
                             id,
                             escape_json(&ns),
+                            pinned,
                             mem.records.len()
                         )
                     }
                     "mem_recall" => {
-                        let query = extract_json_str(trimmed, "query").unwrap_or_default();
-                        let ns = extract_json_str(trimmed, "namespace");
-                        let tag = extract_json_str(trimmed, "tag");
-                        let top_k = extract_json_num(trimmed, "top_k").unwrap_or(5.0) as usize;
+                        let query = extract_json_str(tool_args, "query").unwrap_or_default();
+                        let ns = extract_json_str(tool_args, "namespace");
+                        let tag = extract_json_str(tool_args, "tag");
+                        let top_k = extract_json_num(tool_args, "top_k").unwrap_or(5.0) as usize;
                         let rep = mem.recall(
                             &query,
                             QueryOptions {
@@ -1075,9 +1184,98 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
                         let _ = mem.save(&path);
                         format_report_json(&rep, mem.last_mmap_native)
                     }
+                    "mem_list" => {
+                        let ns = extract_json_str(tool_args, "namespace");
+                        let tag = extract_json_str(tool_args, "tag");
+                        let limit = extract_json_num(tool_args, "limit").unwrap_or(25.0).max(1.0) as usize;
+                        let matched: Vec<_> = mem
+                            .records
+                            .iter()
+                            .filter(|r| !r.is_tombstoned())
+                            .filter(|r| {
+                                ns.as_ref()
+                                    .map(|n| r.namespace.eq_ignore_ascii_case(n))
+                                    .unwrap_or(true)
+                            })
+                            .filter(|r| {
+                                tag.as_ref()
+                                    .map(|tg| r.tags.iter().any(|t| t.eq_ignore_ascii_case(tg)))
+                                    .unwrap_or(true)
+                            })
+                            .collect();
+                        let total_matched = matched.len();
+                        let items: Vec<String> = matched
+                            .into_iter()
+                            .rev()
+                            .take(limit)
+                            .map(|r| {
+                                let tags_str: Vec<String> = r
+                                    .tags
+                                    .iter()
+                                    .map(|t| format!("\"{}\"", escape_json(t)))
+                                    .collect();
+                                format!(
+                                    "{{\"id\":{},\"namespace\":\"{}\",\"content\":\"{}\",\"tags\":[{}],\"importance\":{:.2},\"pinned\":{},\"access_count\":{}}}",
+                                    r.id,
+                                    escape_json(&r.namespace),
+                                    escape_json(&r.content),
+                                    tags_str.join(","),
+                                    r.importance,
+                                    r.is_pinned(),
+                                    r.access_count
+                                )
+                            })
+                            .collect();
+                        format!(
+                            "{{\"total_matched\":{},\"records\":[{}]}}",
+                            total_matched,
+                            items.join(",")
+                        )
+                    }
+                    "mem_get" => {
+                        let target_id = extract_json_num(tool_args, "id").map(|n| n as u64);
+                        if let Some(r) = target_id.and_then(|id| {
+                            mem.records
+                                .iter()
+                                .find(|r| r.id == id && !r.is_tombstoned())
+                        }) {
+                            let tags_str: Vec<String> = r
+                                .tags
+                                .iter()
+                                .map(|t| format!("\"{}\"", escape_json(t)))
+                                .collect();
+                            let edges_str: Vec<String> = mem
+                                .edges()
+                                .iter()
+                                .filter(|e| e.source_id == r.id || e.target_id == r.id)
+                                .map(|e| {
+                                    format!(
+                                        "{{\"source_id\":{},\"target_id\":{},\"kind\":\"{}\",\"weight\":{:.2}}}",
+                                        e.source_id,
+                                        e.target_id,
+                                        e.kind.as_str(),
+                                        e.weight
+                                    )
+                                })
+                                .collect();
+                            format!(
+                                "{{\"id\":{},\"namespace\":\"{}\",\"content\":\"{}\",\"tags\":[{}],\"importance\":{:.2},\"pinned\":{},\"access_count\":{},\"edges\":[{}]}}",
+                                r.id,
+                                escape_json(&r.namespace),
+                                escape_json(&r.content),
+                                tags_str.join(","),
+                                r.importance,
+                                r.is_pinned(),
+                                r.access_count,
+                                edges_str.join(",")
+                            )
+                        } else {
+                            "{\"status\":\"not_found\",\"message\":\"No active memory matched ID\"}".to_string()
+                        }
+                    }
                     "mem_forget" | "mem_delete" => {
-                        let target_id = extract_json_num(trimmed, "id").map(|n| n as u64);
-                        let query = extract_json_str(trimmed, "query");
+                        let target_id = extract_json_num(tool_args, "id").map(|n| n as u64);
+                        let query = extract_json_str(tool_args, "query");
 
                         let result = if let Some(id) = target_id {
                             let content = mem.records.iter().find(|r| r.id == id && !r.is_tombstoned()).map(|r| r.content.clone());
@@ -1108,11 +1306,11 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
                         }
                     }
                     "mem_link" => {
-                        let src = extract_json_num(trimmed, "source_id").unwrap_or(0.0) as u64;
-                        let dst = extract_json_num(trimmed, "target_id").unwrap_or(0.0) as u64;
-                        let kind_s = extract_json_str(trimmed, "kind")
+                        let src = extract_json_num(tool_args, "source_id").unwrap_or(0.0) as u64;
+                        let dst = extract_json_num(tool_args, "target_id").unwrap_or(0.0) as u64;
+                        let kind_s = extract_json_str(tool_args, "kind")
                             .unwrap_or_else(|| "RELATES_TO".to_string());
-                        let weight = extract_json_num(trimmed, "weight").unwrap_or(0.9) as f32;
+                        let weight = extract_json_num(tool_args, "weight").unwrap_or(0.9) as f32;
                         let kind = EdgeKind::from_str(&kind_s);
                         mem.link(src, dst, kind, weight);
                         let _ = mem.save(&path);
@@ -1200,10 +1398,74 @@ fn escape_json(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
             _ => out.push(c),
         }
     }
     out
+}
+
+/// Extracts the raw slice of a JSON object field (e.g. `"arguments": { ... }`) using brace depth tracking.
+fn extract_json_object_slice<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let pat = format!("\"{}\"", key);
+    let mut search_from = 0;
+    while let Some(rel_idx) = json[search_from..].find(&pat) {
+        let idx = search_from + rel_idx + pat.len();
+        let rest = json[idx..].trim_start();
+        if let Some(after_colon) = rest.strip_prefix(':') {
+            let val_start = after_colon.trim_start();
+            if val_start.starts_with('{') {
+                let mut depth = 0usize;
+                let mut in_str = false;
+                let mut esc = false;
+                for (offset, ch) in val_start.char_indices() {
+                    if in_str {
+                        if esc {
+                            esc = false;
+                        } else if ch == '\\' {
+                            esc = true;
+                        } else if ch == '"' {
+                            in_str = false;
+                        }
+                        continue;
+                    }
+                    match ch {
+                        '"' => in_str = true,
+                        '{' => depth += 1,
+                        '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                return Some(&val_start[..=offset]);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        search_from = idx;
+    }
+    None
+}
+
+fn extract_json_bool(json: &str, key: &str) -> Option<bool> {
+    let pat = format!("\"{}\"", key);
+    let mut search_from = 0;
+    while let Some(rel_idx) = json[search_from..].find(&pat) {
+        let idx = search_from + rel_idx + pat.len();
+        let rest = json[idx..].trim_start();
+        if let Some(after_colon) = rest.strip_prefix(':') {
+            let val_start = after_colon.trim_start();
+            if val_start.starts_with("true") {
+                return Some(true);
+            }
+            if val_start.starts_with("false") {
+                return Some(false);
+            }
+        }
+        search_from = idx;
+    }
+    None
 }
 
 fn extract_json_str(json: &str, key: &str) -> Option<String> {
@@ -1262,4 +1524,28 @@ fn extract_json_raw_field(json: &str, key: &str) -> Option<String> {
         .find(|c: char| c == ',' || c == '}' || c.is_whitespace())
         .unwrap_or(after_colon.len());
     Some(after_colon[..end].to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_mcp_arguments_slice_prevents_envelope_id_collision() {
+        let req = r#"{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"mem_forget","arguments":{"query":"old port"}}}"#;
+        let args = extract_json_object_slice(req, "arguments").expect("arguments object");
+        assert_eq!(extract_json_num(args, "id"), None);
+        assert_eq!(extract_json_str(args, "query").as_deref(), Some("old port"));
+
+        let req_pin = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"mem_store","arguments":{"content":"Keep {this} forever","pin":true,"importance":2.5}}}"#;
+        let args_pin = extract_json_object_slice(req_pin, "arguments").expect("arguments object");
+        assert_eq!(extract_json_str(args_pin, "content").as_deref(), Some("Keep {this} forever"));
+        assert_eq!(extract_json_bool(args_pin, "pin"), Some(true));
+        assert_eq!(extract_json_num(args_pin, "importance"), Some(2.5));
+    }
+
+    #[test]
+    fn test_escape_json_control_chars() {
+        assert_eq!(escape_json("a\"b\\c\n\u{0008}"), "a\\\"b\\\\c\\n\\u0008");
+    }
 }
