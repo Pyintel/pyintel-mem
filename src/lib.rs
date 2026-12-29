@@ -8,11 +8,13 @@ pub mod engine;
 pub mod format;
 pub mod graph;
 pub mod hnsw;
+pub mod onnx_embed;
 pub mod quant;
 
 pub use engine::{MemoryRecord, PyintelMem, QueryOptions, QueryReport, ScoredMemory};
 pub use format::{MmapView, PmemHeader, PMEM_MAGIC, PMEM_VERSION};
 pub use graph::{EdgeKind, GraphEdge, TemporalGraph};
+pub use onnx_embed::{OnnxEmbedder, MINILM_DIM};
 pub use quant::{deterministic_text_embedding, Bq1Vector, Sq8Vector};
 
 #[cfg(test)]
@@ -327,6 +329,96 @@ mod tests {
         assert!(rep3.hits.is_empty());
 
         let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn test_importance_damping_and_min_score_and_reinforce_gate() {
+        let mut mem = PyintelMem::new(128, 604_800.0);
+        let t0 = 1_790_000_000u64;
+
+        let id_noise_high_imp = mem.store(
+            None,
+            "education",
+            "Multivariable calculus divergence theorem cylindrical coordinates",
+            vec!["math".into()],
+            None,
+            9.5,
+            false,
+            Some(t0),
+        );
+        let id_real_low_imp = mem.store(
+            None,
+            "hardware",
+            "Adafruit Proximity Trinkey USB auto unlock gesture controller",
+            vec!["trinkey".into(), "usb".into()],
+            None,
+            1.0,
+            false,
+            Some(t0),
+        );
+
+        // Relevant query must put low-importance exact match #1 and must NOT reinforce stale high-imp noise
+        let rep = mem.recall(
+            "trinkey usb unlock gesture",
+            QueryOptions {
+                top_k: 5,
+                now_timestamp: Some(t0 + 86_400),
+                ..Default::default()
+            },
+        );
+        assert!(!rep.hits.is_empty(), "Expected genuine match");
+        assert_eq!(rep.hits[0].id, id_real_low_imp);
+        let noise_rec = mem.records.iter().find(|r| r.id == id_noise_high_imp).unwrap();
+        assert_eq!(
+            noise_rec.access_count, 1,
+            "High-importance noise node must NOT be reinforced"
+        );
+
+        // Completely unrelated query must return empty hits (no top-k noise padding)
+        let rep_empty = mem.recall(
+            "banana smoothie recipe blender",
+            QueryOptions {
+                top_k: 5,
+                now_timestamp: Some(t0 + 86_400),
+                ..Default::default()
+            },
+        );
+        assert!(
+            rep_empty.hits.is_empty(),
+            "Expected empty hits for unrelated query, got {:?}",
+            rep_empty.hits.iter().map(|h| (h.id, h.final_score)).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn test_onnx_minilm_semantic_paraphrase_if_installed() {
+        let Some(emb) = OnnxEmbedder::try_load_default() else {
+            eprintln!("SKIP: ONNX MiniLM model not installed");
+            return;
+        };
+        assert_eq!(emb.dim(), 384);
+        let v_a = Sq8Vector::quantize(&emb.embed("feline resting peacefully on a couch").unwrap());
+        let v_b = Sq8Vector::quantize(&emb.embed("cat sleeping on the sofa").unwrap());
+        let v_c = Sq8Vector::quantize(&emb.embed("quantum chromodynamics lattice gauge theory").unwrap());
+        let sim_close = v_a.cosine_similarity(&v_b);
+        let sim_far = v_a.cosine_similarity(&v_c);
+        eprintln!("MiniLM SQ8 sim_close={:.4} sim_far={:.4}", sim_close, sim_far);
+        assert!(
+            sim_close > 0.55,
+            "Expected real semantic similarity > 0.55 with ZERO shared words, got {}",
+            sim_close
+        );
+        assert!(
+            sim_far < 0.20,
+            "Expected unrelated similarity < 0.20, got {}",
+            sim_far
+        );
+        assert!(
+            sim_close > sim_far + 0.45,
+            "Expected paraphrase ({}) >> unrelated ({})",
+            sim_close,
+            sim_far
+        );
     }
 }
 

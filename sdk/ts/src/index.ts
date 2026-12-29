@@ -48,11 +48,26 @@ export interface ForgetResult {
 
 export interface RecallReport {
   route: string;
+  embedder?: string;
   latency_micros: number;
   candidate_count: number;
   total_active_nodes: number;
+  reinforced_count?: number;
   native_mmap: boolean;
   hits: ScoredHit[];
+}
+
+export interface ReembedResult {
+  status: string;
+  file: string;
+  backup: string;
+  embedder: string;
+  old_dim: number;
+  new_dim: number;
+  total_nodes: number;
+  active_nodes: number;
+  edges: number;
+  elapsed_ms: number;
 }
 
 export function decodePmemHeader(buffer: ArrayBuffer | Uint8Array): PmemHeader {
@@ -115,13 +130,20 @@ export class PyintelMem {
 
   recall(
     query: string,
-    opts?: { topK?: number; namespace?: string; tag?: string }
+    opts?: { topK?: number; namespace?: string; tag?: string; minScore?: number }
   ): RecallReport {
     const args = ["recall", this.dbPath, query, "--json"];
     if (opts?.topK !== undefined) args.push("--top-k", String(opts.topK));
     if (opts?.namespace) args.push("--ns", opts.namespace);
     if (opts?.tag) args.push("--tag", opts.tag);
+    if (opts?.minScore !== undefined) args.push("--min-score", String(opts.minScore));
 
+    const out = execFileSync(this.binPath, args, { encoding: "utf-8" });
+    return JSON.parse(out.trim());
+  }
+
+  reembed(dim = 384): ReembedResult {
+    const args = ["reembed", this.dbPath, "--dim", String(dim)];
     const out = execFileSync(this.binPath, args, { encoding: "utf-8" });
     return JSON.parse(out.trim());
   }

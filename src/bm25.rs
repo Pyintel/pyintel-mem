@@ -357,6 +357,7 @@ impl Bm25Index {
         let b = 0.75f32;
 
         let mut max_possible = 0.0f32;
+        let mut matched_counts: HashMap<u32, usize> = HashMap::new();
 
         for term in &q_tokens {
             let h = Self::term_hash(term);
@@ -375,6 +376,7 @@ impl Bm25Index {
                     let numer = tf * (k1 + 1.0);
                     let denom = tf + k1 * (1.0 - b + b * (dl / avgdl));
                     *raw_scores.entry(post.slot).or_insert(0.0) += idf * (numer / denom);
+                    *matched_counts.entry(post.slot).or_insert(0) += 1;
                 }
             } else {
                 // Fuzzy 1-edit typo recovery across vocabulary (e.g., "scre" -> "score")
@@ -396,14 +398,17 @@ impl Bm25Index {
                                 let numer = tf * (k1 + 1.0);
                                 let denom = tf + k1 * (1.0 - b + b * (dl / avgdl));
                                 *raw_scores.entry(post.slot).or_insert(0.0) += idf * (numer / denom);
+                                *matched_counts.entry(post.slot).or_insert(0) += 1;
                             }
                             break;
                         }
                     }
                 }
                 if !matched_fuzzy {
+                    // Unmatched query terms contribute full IDF weight to denominator so a lone
+                    // incidental word hit on a multi-term query cannot normalize up to 1.0.
                     let idf = ((n_docs + 0.5) / 0.5f32 + 1.0).ln();
-                    max_possible += idf * 0.35;
+                    max_possible += idf * 0.85 * (k1 + 1.0);
                 }
             }
         }
@@ -415,9 +420,16 @@ impl Bm25Index {
                     max_observed = s;
                 }
             }
-            let norm_denom = max_observed.max(max_possible * 0.35).max(1e-6);
-            for val in raw_scores.values_mut() {
-                *val = (*val / norm_denom).clamp(0.0, 1.0);
+            let norm_denom = max_observed.max(max_possible * 0.55).max(1e-6);
+            let q_len = q_tokens.len() as f32;
+            for (&slot, val) in raw_scores.iter_mut() {
+                let mut norm = (*val / norm_denom).clamp(0.0, 1.0);
+                if q_tokens.len() >= 2 {
+                    let hit_terms = matched_counts.get(&slot).copied().unwrap_or(0) as f32;
+                    let cov = (hit_terms / q_len).clamp(0.0, 1.0);
+                    norm *= 0.45 + 0.55 * cov;
+                }
+                *val = norm;
             }
         }
 

@@ -1,6 +1,6 @@
 //! `pmem` — Pyintel Mem Standalone CLI, Empirical Benchmark Runner & MCP Stdio Server
 
-use pyintel_mem::{EdgeKind, PyintelMem, QueryOptions};
+use pyintel_mem::{EdgeKind, OnnxEmbedder, PyintelMem, QueryOptions};
 use std::env;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -26,6 +26,7 @@ fn main() {
         "skill" => cmd_skill(rest),
         "global" => cmd_global(rest),
         "stats" => cmd_stats(rest),
+        "reembed" => cmd_reembed(rest),
         "bench" => cmd_bench(rest),
         "mcp" => cmd_mcp(rest),
         _ => Err(format!("Unknown subcommand '{}'. Run `pmem --help`.", sub)),
@@ -44,7 +45,8 @@ Pyintel Mem (`pmem`) v0.1.4 — Sub-Millisecond Binary Vector & Temporal Graph M
 Magic: 0x50 0x4D ('PM') | Quantization: SQ8 + BQ1 | Hybrid: Vector + BM25 + Graph + Decay
 
 USAGE:
-  pmem recall [<file.pmem>] \"<query>\" [--top-k 5] [--ns <namespace>] [--tag <tag>] [--json]
+  pmem recall [<file.pmem>] \"<query>\" [--top-k 5] [--ns <namespace>] [--tag <tag>] [--min-score 0.14] [--json]
+  pmem reembed [<file.pmem>] [--dim 384]
   pmem list   [<file.pmem>] [--ns <namespace>] [--tag <tag>] [--limit 50] [--json]
   pmem forget [<file.pmem>] <id | \"query\"> [--json]
   pmem delete [<file.pmem>] <id | \"query\"> [--json]
@@ -201,9 +203,26 @@ fn load_or_create(path: &Path, default_dim: usize, default_hl: f32) -> Result<Py
     }
 }
 
+fn embed_for_store(embedder: Option<&OnnxEmbedder>, store_dim: usize, text: &str) -> Option<Vec<f32>> {
+    let emb = embedder?;
+    if emb.dim() != store_dim {
+        return None;
+    }
+    emb.embed(text).ok()
+}
+
+fn embedder_label(embedder: Option<&OnnxEmbedder>, store_dim: usize) -> &'static str {
+    match embedder {
+        Some(emb) if emb.dim() == store_dim => emb.name(),
+        Some(_) => "hash_fallback_dim_mismatch",
+        None => "hash_fallback",
+    }
+}
+
 fn cmd_init(args: &[String]) -> Result<(), String> {
     let (path, rem) = resolve_db_and_args(args);
-    let mut dim = 128usize;
+    let embedder = OnnxEmbedder::try_load_default();
+    let mut dim = embedder.as_ref().map(|e| e.dim()).unwrap_or(128);
     let mut half_life = 604_800.0f32;
 
     let mut i = 0;
@@ -291,15 +310,35 @@ fn cmd_store(args: &[String]) -> Result<(), String> {
         return Err("Missing fact text. Pass `pmem store \"<fact>\"` or `--text \"<fact>\"`.".into());
     }
 
-    let mut mem = load_or_create(&path, 128, 604_800.0)?;
-    let id = mem.store(custom_id, &ns, &text, tags, None, importance, pin, None);
+    let embedder = OnnxEmbedder::try_load_default();
+    let default_dim = embedder.as_ref().map(|e| e.dim()).unwrap_or(128);
+    let mut mem = load_or_create(&path, default_dim, 604_800.0)?;
+    let mut embed_text = text.clone();
+    for t in &tags {
+        embed_text.push(' ');
+        embed_text.push_str(t);
+    }
+    let vec_opt = embed_for_store(embedder.as_ref(), mem.dim, &embed_text);
+    let emb_label = embedder_label(embedder.as_ref(), mem.dim);
+    let id = mem.store(
+        custom_id,
+        &ns,
+        &text,
+        tags,
+        vec_opt.as_deref(),
+        importance,
+        pin,
+        None,
+    );
     mem.save(&path).map_err(|e| e.to_string())?;
     register_store(&path);
     println!(
-        "{{\"status\":\"ok\",\"id\":{},\"namespace\":\"{}\",\"nodes\":{}}}",
+        "{{\"status\":\"ok\",\"id\":{},\"namespace\":\"{}\",\"nodes\":{},\"dim\":{},\"embedder\":\"{}\"}}",
         id,
         escape_json(&ns),
-        mem.records.len()
+        mem.records.len(),
+        mem.dim,
+        emb_label
     );
     Ok(())
 }
@@ -534,6 +573,10 @@ fn cmd_recall(args: &[String]) -> Result<(), String> {
                 opts.include_superseded = true;
                 i += 1;
             }
+            "--min-score" if i + 1 < rem.len() => {
+                opts.min_score = rem[i + 1].parse().map_err(|_| "Invalid --min-score")?;
+                i += 2;
+            }
             "--json" => {
                 as_json = true;
                 i += 1;
@@ -542,25 +585,34 @@ fn cmd_recall(args: &[String]) -> Result<(), String> {
         }
     }
 
+    let embedder = OnnxEmbedder::try_load_default();
     let mut mem = PyintelMem::load_mmap(&path)?;
     register_store(&path);
     let mmap_native = mem.last_mmap_native;
+    let emb_label = embedder_label(embedder.as_ref(), mem.dim);
+    if opts.query_vector.is_none() {
+        opts.query_vector = embed_for_store(embedder.as_ref(), mem.dim, query);
+    }
     let report = mem.recall(query, opts.clone());
-    if opts.reinforce_on_recall && !report.hits.is_empty() {
+    if opts.reinforce_on_recall && report.reinforced_count > 0 {
         let _ = mem.save(&path);
     }
 
     if as_json {
-        println!("{}", format_report_json(&report, mmap_native));
+        println!("{}", format_report_json_ex(&report, mmap_native, emb_label));
     } else {
         println!(
-            "=== Pyintel Mem Recall ({:.1} µs | route: {} | candidates: {}/{} | native_mmap: {}) ===",
+            "=== Pyintel Mem Recall ({:.1} µs | route: {} | embedder: {} | candidates: {}/{} | native_mmap: {}) ===",
             report.latency_micros,
             report.route_used,
+            emb_label,
             report.candidate_count,
             report.total_active_nodes,
             mmap_native
         );
+        if report.hits.is_empty() {
+            println!("  (no memories cleared min_score={:.2})", opts.min_score);
+        }
         for (rank, h) in report.hits.iter().enumerate() {
             println!(
                 "  #{:<2} [id={}] (score={:.4} | vec={:.3} bm25={:.3} graph={:.3} decay={:.3} imp={:.1}) [{}]",
@@ -841,6 +893,7 @@ fn cmd_global(args: &[String]) -> Result<(), String> {
         }
     }
 
+    let embedder = OnnxEmbedder::try_load_default();
     let stores = load_registered_stores();
     let t0 = Instant::now();
     let mut global_hits: Vec<(String, String, pyintel_mem::ScoredMemory)> = Vec::new();
@@ -855,11 +908,15 @@ fn cmd_global(args: &[String]) -> Result<(), String> {
         }
         if let Ok(mut mem) = PyintelMem::load_mmap(sp) {
             stores_searched += 1;
-            let rep = mem.recall(query, opts.clone());
+            let mut local_opts = opts.clone();
+            if local_opts.query_vector.is_none() {
+                local_opts.query_vector = embed_for_store(embedder.as_ref(), mem.dim, query);
+            }
+            let rep = mem.recall(query, local_opts);
             sum_query_us += rep.latency_micros;
             total_nodes += rep.total_active_nodes;
             total_candidates += rep.candidate_count;
-            if opts.reinforce_on_recall && !rep.hits.is_empty() {
+            if opts.reinforce_on_recall && rep.reinforced_count > 0 {
                 let _ = mem.save(sp);
             }
             let short_name = sp
@@ -943,18 +1000,86 @@ fn cmd_global(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_reembed(args: &[String]) -> Result<(), String> {
+    let (path, rem) = resolve_db_and_args(args);
+    let embedder = OnnxEmbedder::try_load_default()
+        .ok_or_else(|| "ONNX embedder not found (need onnxruntime.dll + models/all-MiniLM-L6-v2)".to_string())?;
+    let mut target_dim = embedder.dim();
+    let mut i = 0;
+    while i < rem.len() {
+        match rem[i].as_str() {
+            "--dim" if i + 1 < rem.len() => {
+                target_dim = rem[i + 1].parse().map_err(|_| "Invalid --dim")?;
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    if target_dim != embedder.dim() {
+        return Err(format!(
+            "Model '{}' outputs dim={} (requested --dim {})",
+            embedder.name(),
+            embedder.dim(),
+            target_dim
+        ));
+    }
+
+    let mut mem = PyintelMem::load_mmap(&path)?;
+    let old_dim = mem.dim;
+    let total = mem.records.len();
+    let active = mem.records.iter().filter(|r| !r.is_tombstoned()).count();
+    let edges = mem.edges().len();
+
+    let bak_path = PathBuf::from(format!("{}.bak", path.display()));
+    let _ = std::fs::copy(&path, &bak_path);
+
+    let t0 = Instant::now();
+    let mut embed_err: Option<String> = None;
+    mem.reembed_all(target_dim, |text| match embedder.embed(text) {
+        Ok(v) => v,
+        Err(e) => {
+            if embed_err.is_none() {
+                embed_err = Some(e);
+            }
+            vec![0.0f32; target_dim]
+        }
+    });
+    if let Some(e) = embed_err {
+        return Err(format!("Re-embed failed: {}", e));
+    }
+    mem.save(&path).map_err(|e| e.to_string())?;
+    register_store(&path);
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "{{\"status\":\"ok\",\"file\":\"{}\",\"backup\":\"{}\",\"embedder\":\"{}\",\"old_dim\":{},\"new_dim\":{},\"total_nodes\":{},\"active_nodes\":{},\"edges\":{},\"elapsed_ms\":{:.1}}}",
+        escape_json(&path.display().to_string()),
+        escape_json(&bak_path.display().to_string()),
+        embedder.name(),
+        old_dim,
+        mem.dim,
+        total,
+        active,
+        edges,
+        elapsed_ms
+    );
+    Ok(())
+}
+
 fn cmd_stats(args: &[String]) -> Result<(), String> {
     let (path, _rem) = resolve_db_and_args(args);
     let file_size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    let embedder = OnnxEmbedder::try_load_default();
     let mem = PyintelMem::load_mmap(&path)?;
     register_store(&path);
     let active = mem.records.iter().filter(|r| !r.is_tombstoned()).count();
+    let emb_label = embedder_label(embedder.as_ref(), mem.dim);
 
     println!(
-        "{{\"file\":\"{}\",\"size_bytes\":{},\"dim\":{},\"total_nodes\":{},\"active_nodes\":{},\"edges\":{},\"hnsw_max_layer\":{},\"native_mmap\":{}}}",
+        "{{\"file\":\"{}\",\"size_bytes\":{},\"dim\":{},\"embedder\":\"{}\",\"total_nodes\":{},\"active_nodes\":{},\"edges\":{},\"hnsw_max_layer\":{},\"native_mmap\":{}}}",
         escape_json(&path.display().to_string()),
         file_size,
         mem.dim,
+        emb_label,
         mem.records.len(),
         active,
         mem.edges().len(),
@@ -1101,7 +1226,9 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
         PathBuf::from(&args[0])
     };
 
-    let mut mem = load_or_create(&path, 128, 604_800.0)?;
+    let embedder = OnnxEmbedder::try_load_default();
+    let default_dim = embedder.as_ref().map(|e| e.dim()).unwrap_or(128);
+    let mut mem = load_or_create(&path, default_dim, 604_800.0)?;
     let stdin = io::stdin();
     let mut stdout = io::stdout();
 
@@ -1131,7 +1258,7 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
                 "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"tools\":[{}, {}, {}, {}, {}, {}, {}, {}]}}}}",
                 req_id,
                 r#"{"name":"mem_store","description":"Store a fact or episodic memory into the persistent .pmem binary vector & temporal graph store","inputSchema":{"type":"object","properties":{"content":{"type":"string"},"namespace":{"type":"string"},"tags":{"type":"string","description":"Comma-separated tags"},"importance":{"type":"number"},"pin":{"type":"boolean","description":"If true, memory never decays under Ebbinghaus forgetting"}},"required":["content"]}}"#,
-                r#"{"name":"mem_recall","description":"Recall relevant memories using 4-signal hybrid scoring (SQ8/BQ1 vector + Okapi BM25 + 2-hop graph boost + Ebbinghaus temporal decay)","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"namespace":{"type":"string"},"tag":{"type":"string"},"top_k":{"type":"integer"}},"required":["query"]}}"#,
+                r#"{"name":"mem_recall","description":"Recall relevant memories using 4-signal hybrid scoring (SQ8/BQ1 vector + Okapi BM25 + 2-hop graph boost + Ebbinghaus temporal decay) with relevance floor and dampened importance","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"namespace":{"type":"string"},"tag":{"type":"string"},"top_k":{"type":"integer"},"min_score":{"type":"number"}},"required":["query"]}}"#,
                 r#"{"name":"mem_list","description":"List active memories (newest first) with optional namespace, tag, and limit filters","inputSchema":{"type":"object","properties":{"namespace":{"type":"string"},"tag":{"type":"string"},"limit":{"type":"integer"}}}}"#,
                 r#"{"name":"mem_get","description":"Fetch a single active memory node by ID along with its metadata and graph edges","inputSchema":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}}"#,
                 r#"{"name":"mem_forget","description":"Delete or tombstone an outdated or unwanted memory by node ID or search query from the active .pmem store","inputSchema":{"type":"object","properties":{"id":{"type":"integer","description":"Memory node ID to forget"},"query":{"type":"string","description":"Search query to find and forget the top matching memory if ID is unknown"}}}}"#,
@@ -1157,13 +1284,31 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
                             .collect();
                         let imp = extract_json_num(tool_args, "importance").unwrap_or(1.0) as f32;
                         let pinned = extract_json_bool(tool_args, "pin").unwrap_or(false);
-                        let id = mem.store(None, &ns, &content, tags, None, imp, pinned, None);
+                        let mut embed_text = content.clone();
+                        for t in &tags {
+                            embed_text.push(' ');
+                            embed_text.push_str(t);
+                        }
+                        let vec_opt = embed_for_store(embedder.as_ref(), mem.dim, &embed_text);
+                        let emb_label = embedder_label(embedder.as_ref(), mem.dim);
+                        let id = mem.store(
+                            None,
+                            &ns,
+                            &content,
+                            tags,
+                            vec_opt.as_deref(),
+                            imp,
+                            pinned,
+                            None,
+                        );
                         let _ = mem.save(&path);
                         format!(
-                            "{{\"status\":\"stored\",\"id\":{},\"namespace\":\"{}\",\"pinned\":{},\"total_nodes\":{}}}",
+                            "{{\"status\":\"stored\",\"id\":{},\"namespace\":\"{}\",\"pinned\":{},\"dim\":{},\"embedder\":\"{}\",\"total_nodes\":{}}}",
                             id,
                             escape_json(&ns),
                             pinned,
+                            mem.dim,
+                            emb_label,
                             mem.records.len()
                         )
                     }
@@ -1172,17 +1317,24 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
                         let ns = extract_json_str(tool_args, "namespace");
                         let tag = extract_json_str(tool_args, "tag");
                         let top_k = extract_json_num(tool_args, "top_k").unwrap_or(5.0) as usize;
-                        let rep = mem.recall(
-                            &query,
-                            QueryOptions {
-                                top_k: top_k.max(1),
-                                namespace: ns,
-                                required_tag: tag,
-                                ..Default::default()
-                            },
-                        );
-                        let _ = mem.save(&path);
-                        format_report_json(&rep, mem.last_mmap_native)
+                        let min_score = extract_json_num(tool_args, "min_score").map(|v| v as f32);
+                        let qvec = embed_for_store(embedder.as_ref(), mem.dim, &query);
+                        let emb_label = embedder_label(embedder.as_ref(), mem.dim);
+                        let mut opts = QueryOptions {
+                            top_k: top_k.max(1),
+                            namespace: ns,
+                            required_tag: tag,
+                            query_vector: qvec,
+                            ..Default::default()
+                        };
+                        if let Some(ms) = min_score {
+                            opts.min_score = ms;
+                        }
+                        let rep = mem.recall(&query, opts);
+                        if rep.reinforced_count > 0 {
+                            let _ = mem.save(&path);
+                        }
+                        format_report_json_ex(&rep, mem.last_mmap_native, emb_label)
                     }
                     "mem_list" => {
                         let ns = extract_json_str(tool_args, "namespace");
@@ -1324,9 +1476,11 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
                     }
                     "mem_stats" => {
                         let active = mem.records.iter().filter(|r| !r.is_tombstoned()).count();
+                        let emb_label = embedder_label(embedder.as_ref(), mem.dim);
                         format!(
-                            "{{\"dim\":{},\"total_nodes\":{},\"active_nodes\":{},\"edges\":{},\"native_mmap\":{}}}",
+                            "{{\"dim\":{},\"embedder\":\"{}\",\"total_nodes\":{},\"active_nodes\":{},\"edges\":{},\"native_mmap\":{}}}",
                             mem.dim,
+                            emb_label,
                             mem.records.len(),
                             active,
                             mem.edges().len(),
@@ -1355,7 +1509,11 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn format_report_json(rep: &pyintel_mem::QueryReport, native_mmap: bool) -> String {
+fn format_report_json_ex(
+    rep: &pyintel_mem::QueryReport,
+    native_mmap: bool,
+    embedder: &str,
+) -> String {
     let mut hits_json = Vec::with_capacity(rep.hits.len());
     for h in &rep.hits {
         let tags_str: Vec<String> = h
@@ -1379,11 +1537,13 @@ fn format_report_json(rep: &pyintel_mem::QueryReport, native_mmap: bool) -> Stri
         ));
     }
     format!(
-        "{{\"route\":\"{}\",\"latency_micros\":{:.2},\"candidate_count\":{},\"total_active_nodes\":{},\"native_mmap\":{},\"hits\":[{}]}}",
+        "{{\"route\":\"{}\",\"embedder\":\"{}\",\"latency_micros\":{:.2},\"candidate_count\":{},\"total_active_nodes\":{},\"reinforced_count\":{},\"native_mmap\":{},\"hits\":[{}]}}",
         rep.route_used,
+        embedder,
         rep.latency_micros,
         rep.candidate_count,
         rep.total_active_nodes,
+        rep.reinforced_count,
         native_mmap,
         hits_json.join(",")
     )

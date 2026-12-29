@@ -58,6 +58,12 @@ pub struct QueryOptions {
     pub weight_vector: f32,
     pub weight_bm25: f32,
     pub weight_graph: f32,
+    /// Minimum `base_relevance` (vector + BM25 + graph, before decay/importance) required
+    /// for a node to be returned. Prevents low-relevance noise from filling top_k.
+    pub min_score: f32,
+    /// Minimum `base_relevance` required before `reinforce_on_recall` bumps `access_count`
+    /// and resets `last_accessed`, stopping accidental noise hits from extending stale notes.
+    pub reinforce_min_relevance: f32,
     pub now_timestamp: Option<u64>,
     pub reinforce_on_recall: bool,
     pub include_superseded: bool,
@@ -73,6 +79,8 @@ impl Default for QueryOptions {
             weight_vector: 0.45,
             weight_bm25: 0.35,
             weight_graph: 0.20,
+            min_score: 0.14,
+            reinforce_min_relevance: 0.22,
             now_timestamp: None,
             reinforce_on_recall: true,
             include_superseded: false,
@@ -104,6 +112,7 @@ pub struct QueryReport {
     pub route_used: &'static str,
     pub candidate_count: usize,
     pub total_active_nodes: usize,
+    pub reinforced_count: usize,
     pub latency_micros: f64,
 }
 
@@ -373,6 +382,7 @@ impl PyintelMem {
                 route_used: "empty",
                 candidate_count: 0,
                 total_active_nodes: total_active,
+                reinforced_count: 0,
                 latency_micros: t0.elapsed().as_secs_f64() * 1_000_000.0,
             };
         }
@@ -460,6 +470,7 @@ impl PyintelMem {
         struct RawScore {
             slot: u32,
             final_score: f32,
+            base_relevance: f32,
             v_s: f32,
             b_s: f32,
             g_s: f32,
@@ -480,13 +491,24 @@ impl PyintelMem {
 
             let base_relevance =
                 opts.weight_vector * v_s + opts.weight_bm25 * b_s + opts.weight_graph * g_s;
+            if opts.min_score > 0.0 && base_relevance < opts.min_score {
+                continue;
+            }
             // Multi-Signal Agreement Synergy: boosts nodes corroborated by both semantic vector and lexical/graph signals
             let synergy = 1.0 + 0.25 * (v_s * b_s).sqrt() + 0.15 * g_s.min(1.0);
-            let final_score = base_relevance * synergy * decay * rec.importance;
+            // Dampened log importance boost (~0.65x to ~1.46x) so relevance always dominates over priority tags.
+            let imp_clamped = rec.importance.clamp(0.1, 10.0);
+            let importance_boost = if imp_clamped >= 1.0 {
+                1.0 + 0.20 * imp_clamped.ln()
+            } else {
+                (0.65 + 0.35 * imp_clamped).max(0.65)
+            };
+            let final_score = base_relevance * synergy * decay * importance_boost;
 
             raw_ranked.push(RawScore {
                 slot,
                 final_score,
+                base_relevance,
                 v_s,
                 b_s,
                 g_s,
@@ -501,13 +523,15 @@ impl PyintelMem {
         });
         raw_ranked.truncate(opts.top_k);
 
-        // 6. Materialize top_k ScoredMemory structs & apply spaced-repetition reinforcement
+        // 6. Materialize top_k ScoredMemory structs & apply gated spaced-repetition reinforcement
+        let mut reinforced_count = 0usize;
         let mut hits: Vec<ScoredMemory> = Vec::with_capacity(raw_ranked.len());
         for item in raw_ranked {
             let rec = &mut self.records[item.slot as usize];
-            if opts.reinforce_on_recall {
+            if opts.reinforce_on_recall && item.base_relevance >= opts.reinforce_min_relevance {
                 rec.access_count = rec.access_count.saturating_add(1);
                 rec.last_accessed = now;
+                reinforced_count += 1;
             }
             let rec_immut = &self.records[item.slot as usize];
             hits.push(ScoredMemory {
@@ -533,6 +557,7 @@ impl PyintelMem {
             route_used,
             candidate_count: allowed_slots.len(),
             total_active_nodes: total_active,
+            reinforced_count,
             latency_micros,
         }
     }
@@ -795,6 +820,35 @@ impl PyintelMem {
         }
 
         Ok(engine)
+    }
+
+    /// Re-embeds all records into a new vector dimension `new_dim` using `embed_fn`,
+    /// preserving IDs, timestamps, access counts, importance, pinned/tombstone flags,
+    /// BM25 lexical index, and all temporal knowledge graph edges.
+    pub fn reembed_all<F>(&mut self, new_dim: usize, mut embed_fn: F)
+    where
+        F: FnMut(&str) -> Vec<f32>,
+    {
+        let dim = new_dim.max(8);
+        self.dim = dim;
+        self.sq8_vectors.clear();
+        self.bq1_vectors.clear();
+        self.hnsw = HnswIndex::default();
+
+        for slot_idx in 0..self.records.len() {
+            let rec = &self.records[slot_idx];
+            let mut text = rec.content.clone();
+            for t in &rec.tags {
+                text.push(' ');
+                text.push_str(t);
+            }
+            let vec = embed_fn(&text);
+            let sq8 = Sq8Vector::quantize(&vec);
+            let bq1 = Bq1Vector::quantize(&vec);
+            self.sq8_vectors.push(sq8);
+            self.bq1_vectors.push(bq1);
+            self.hnsw.insert(slot_idx as u32, &self.sq8_vectors);
+        }
     }
 
     /// Returns all edges in the temporal knowledge graph.
